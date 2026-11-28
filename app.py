@@ -1,5 +1,12 @@
+import json
+import re
+from typing import List, Optional
+
 import pandas as pd
 import streamlit as st
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
 
 st.set_page_config(page_title="MTG Deckbuilder", layout="centered")
 
@@ -68,15 +75,12 @@ def load_data(format_name: str) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = ""
 
-    # 文字列列の正規化
     str_cols = ["name", "mana cost", "colors", "type", "p/t", "loyalty", "text", "format status", "image url"]
     for col in str_cols:
         df[col] = df[col].fillna("").astype(str).str.strip()
 
-    # マナ総量を数値化
     df["mana value"] = pd.to_numeric(df["mana value"], errors="coerce").fillna(0)
 
-    # 重複除去と突合用キー列の作成
     df = df.drop_duplicates(subset=["name"], keep="first").reset_index(drop=True)
     df["name_lower"] = df["name"].str.lower()
     df["front_name_lower"] = df["name_lower"].str.split(" // ").str[0]
@@ -89,12 +93,10 @@ def resolve_card_name(raw_name: str, df: pd.DataFrame):
         return None
     q = raw_name.strip().lower()
 
-    # 1. 完全一致
     exact = df[df["name_lower"] == q]
     if not exact.empty:
         return exact.iloc[0]["name"]
 
-    # 2. 両面・出来事・分割カードの表面名で一致
     front = df[df["front_name_lower"] == q]
     if not front.empty:
         return front.iloc[0]["name"]
@@ -103,7 +105,7 @@ def resolve_card_name(raw_name: str, df: pd.DataFrame):
 
 
 def build_deck_payload(deck_details: pd.DataFrame) -> list:
-    """次のステップ（Gemini API診断）に渡す1デッキ分の構造化データを作成"""
+    """Gemini API診断に渡す1デッキ分の構造化データを作成"""
     payload = []
     for _, row in deck_details.iterrows():
         payload.append({
@@ -120,6 +122,108 @@ def build_deck_payload(deck_details: pd.DataFrame) -> list:
             "text": str(row.get("text", "")),
         })
     return payload
+
+
+# ==========================================
+# Gemini API 出力スキーマ & 診断・検索ロジック
+# ==========================================
+class SearchSpec(BaseModel):
+    reason: str = Field(description="この枠を補強すべき理由（日本語）")
+    colors: List[str] = Field(description="推奨する色 (例: ['W', 'B']。無色のみなら空リスト)")
+    max_cmc: Optional[int] = Field(default=None, description="推奨する最大マナ総量")
+    card_type: Optional[str] = Field(default=None, description="推奨する英語カードタイプ (例: Instant, Sorcery, Creature, Enchantment, Artifact)")
+    keywords: List[str] = Field(description="オラクルテキストに含まれていてほしい英語キーワード (例: ['exile', 'destroy', 'graveyard', 'draw'])")
+
+
+class CutCandidate(BaseModel):
+    card_name: str = Field(description="デッキ内の抜く・減らす候補のカード名")
+    reason: str = Field(description="抜く・枚数を減らすべき理由（日本語）")
+
+
+class DeckDiagnosis(BaseModel):
+    summary: str = Field(description="デッキの全体評価・アーキタイプ分析（日本語）")
+    strengths: List[str] = Field(description="デッキの強み（日本語）")
+    weaknesses: List[str] = Field(description="弱点・マナカーブの課題・苦手なマッチアップ（日本語）")
+    cut_candidates: List[CutCandidate] = Field(description="入れ替え候補（抜く枠）")
+    search_specs: List[SearchSpec] = Field(description="補強すべきカードのスペック要件（具体的なカード名は絶対に含めない）")
+
+
+def diagnose_deck_with_gemini(
+    deck_payload: list,
+    stats: dict,
+    model_name: str,
+    format_name: str,
+    user_note: str = "",
+) -> DeckDiagnosis:
+    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+    system_instruction = """
+あなたはMTG（マジック：ザ・ギャザリング）の熟練デッキビルダー兼アナリストです。
+以下のルールを厳守してデッキを診断してください。
+1. 渡されたデッキデータ（カードテキスト・枚数・集計値）のみを事実として扱うこと。
+2. 補強枠の提案（search_specs）において、具体的なカード名は絶対に挙げないこと。代わりに、必要な色（W/U/B/R/G）・最大マナ総量・英語のカードタイプ・オラクルテキストの英語キーワードのみを出力すること。
+3. 診断コメントや理由は日本語で簡潔かつ鋭く記述すること。
+"""
+
+    prompt = f"""
+対象フォーマット: {format_name}
+ユーザーからの補足・相談内容: {user_note if user_note.strip() else "特になし（総合的に診断してほしい）"}
+
+【デッキ集計データ】
+{json.dumps(stats, ensure_ascii=False, indent=2)}
+
+【採用カード一覧】
+{json.dumps(deck_payload, ensure_ascii=False, indent=2)}
+"""
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=DeckDiagnosis,
+            temperature=0.2,
+        ),
+    )
+    return DeckDiagnosis.model_validate_json(response.text)
+
+
+def filter_card_pool_by_spec(
+    df: pd.DataFrame,
+    spec: SearchSpec,
+    exclude_ub: bool = True,
+    exclude_banned: bool = True,
+) -> pd.DataFrame:
+    """Geminiが出力したSearchSpecを使って最新DBを絞り込む"""
+    filtered = df.copy()
+
+    if exclude_banned:
+        filtered = filtered[filtered["format status"].str.lower() != "banned"]
+    if exclude_ub:
+        filtered = filtered[filtered["format status"].str.lower() != "universes beyond"]
+
+    if spec.max_cmc is not None:
+        filtered = filtered[filtered["mana value"] <= spec.max_cmc]
+
+    if spec.card_type:
+        filtered = filtered[filtered["type"].str.contains(re.escape(spec.card_type), case=False, na=False)]
+
+    if spec.colors:
+        allowed = {c.upper() for c in spec.colors}
+        def fits_colors(color_str):
+            if not color_str:
+                return True
+            card_colors = {c.strip().upper() for c in color_str.split(",") if c.strip()}
+            return card_colors.issubset(allowed)
+        filtered = filtered[filtered["colors"].apply(fits_colors)]
+
+    if spec.keywords:
+        kw_pattern = "|".join(re.escape(k) for k in spec.keywords if k.strip())
+        if kw_pattern:
+            filtered = filtered[filtered["text"].str.contains(kw_pattern, case=False, na=False)]
+
+    return filtered.sort_values(by=["mana value", "name"]).reset_index(drop=True)
 
 
 # ==========================================
@@ -207,6 +311,8 @@ def clear_deck_on_format_change():
         return
     st.session_state.deck = []
     st.session_state.not_found_cards = []
+    st.session_state.pop("diagnosis", None)
+    st.session_state.pop("active_spec", None)
     st.session_state.current_format = st.session_state.format_selector
     st.toast("フォーマットが変更されたため、デッキをリセットしました。", icon="🔄")
 
@@ -292,11 +398,9 @@ if not deck_df.empty:
     counts = deck_df.groupby(["name", "board"])["count"].sum().reset_index()
     deck_details = pd.merge(deck_details.drop(columns=["count"]), counts, on=["name", "board"])
 
-    # マナ総量（昇順） -> 名前（アルファベット順）でソート
     deck_details["sort_cmc"] = pd.to_numeric(deck_details["mana value"], errors="coerce").fillna(0)
     deck_details = deck_details.sort_values(by=["sort_cmc", "name"]).reset_index(drop=True)
 
-    # カードタイプの分類（土地・クリーチャー・その他）
     deck_details["category"] = "other"
     type_str = deck_details["type"].fillna("").astype(str).str.lower()
     deck_details.loc[type_str.str.contains("creature"), "category"] = "creature"
@@ -343,6 +447,7 @@ if not deck_df.empty:
     col4.metric("平均マナ総量", f"{avg_cmc:.2f}")
 
     st.subheader("📈 マナカーブ（メインボード / 土地を除く）")
+    curve_data = {}
     if not spells_df.empty:
         spells_df["numeric_cmc"] = spells_df["mana value"].astype(int)
         spells_df["マナ総量"] = spells_df["numeric_cmc"].apply(lambda x: min(x, 7))
@@ -359,7 +464,6 @@ if not deck_df.empty:
             f"DBからテキストを取得できなかったカード: {', '.join(st.session_state.not_found_cards)}"
         )
 
-    # Gemini連携用の1デッキ分データを生成して保持
     deck_payload = build_deck_payload(deck_details)
     st.session_state["deck_payload"] = deck_payload
 
@@ -448,7 +552,136 @@ if not deck_df.empty:
         st.session_state.deck = new_deck
         st.rerun()
 
+    # ==========================================
+    # ★ AIデッキ診断 ＆ 補強枠の検索連動（パターンA）
+    # ==========================================
+    st.divider()
+    st.subheader("🤖 AIデッキ診断 ＆ 補強カード検索")
+
+    col_m, col_u1, col_u2 = st.columns([2, 1, 1])
+    with col_m:
+        model_choice = st.selectbox(
+            "使用モデル",
+            options=["gemini-4-hydrogen", "gemini-4-neon"],
+            index=0,
+            help="無料枠で使えるのは Hydrogen です。Neon は有料API設定時のみ利用できます。",
+        )
+    with col_u1:
+        st.write("")
+        exclude_ub = st.checkbox("UB除外", value=True, help="Universes Beyondを検索結果から除外")
+    with col_u2:
+        st.write("")
+        exclude_banned = st.checkbox("禁止除外", value=True, help="Bannedを検索結果から除外")
+
+    user_note = st.text_input(
+        "診断時の相談・方針（任意）",
+        placeholder="例：対アグロの序盤がキツい / サイドボードを厚くしたい",
+    )
+
+    if st.button("✨ このデッキをAI診断する", type="primary", use_container_width=True):
+        if "GEMINI_API_KEY" not in st.secrets:
+            st.error("Secretsに GEMINI_API_KEY が設定されていません。")
+        else:
+            diag_stats = {
+                "main_count": int(main_count),
+                "side_count": int(side_count),
+                "land_count": int(total_lands),
+                "spell_count": int(total_spells),
+                "avg_cmc": round(avg_cmc, 2),
+                "mana_curve": {str(k): int(v) for k, v in curve_data.items()},
+            }
+            with st.spinner(f"{model_choice} でデッキを診断中..."):
+                try:
+                    st.session_state["diagnosis"] = diagnose_deck_with_gemini(
+                        deck_payload=deck_payload,
+                        stats=diag_stats,
+                        model_name=model_choice,
+                        format_name=selected_format,
+                        user_note=user_note,
+                    )
+                    st.session_state.pop("active_spec", None)
+                except Exception as e:
+                    st.error(f"診断中にエラーが発生しました: {e}")
+
+    if "diagnosis" in st.session_state:
+        diag: DeckDiagnosis = st.session_state["diagnosis"]
+        st.markdown("#### 📋 全体評価")
+        st.write(diag.summary)
+
+        c_str, c_weak = st.columns(2)
+        with c_str:
+            st.markdown("**✅ 強み**")
+            for s in diag.strengths:
+                st.markdown(f"- {s}")
+        with c_weak:
+            st.markdown("**⚠️ 弱点・課題**")
+            for w in diag.weaknesses:
+                st.markdown(f"- {w}")
+
+        if diag.cut_candidates:
+            st.markdown("**✂️ 入れ替え候補（抜く・減らす枠）**")
+            for cut in diag.cut_candidates:
+                st.markdown(f"- **{cut.card_name}**: {cut.reason}")
+
+        st.markdown("#### 🔎 補強枠の提案（最新DBから検索）")
+        for idx, spec in enumerate(diag.search_specs):
+            with st.expander(f"補強案 {idx + 1}: {spec.reason}", expanded=True):
+                st.caption(
+                    f"色: `{spec.colors or ['無色']}` / 最大総量: `{spec.max_cmc}` / "
+                    f"タイプ: `{spec.card_type or '指定なし'}` / キーワード: `{spec.keywords}`"
+                )
+                if st.button("この条件でカードプールを検索", key=f"spec_btn_{idx}"):
+                    st.session_state["active_spec"] = spec
+
+        if "active_spec" in st.session_state:
+            active_spec: SearchSpec = st.session_state["active_spec"]
+            st.markdown(f"##### 検索結果：{active_spec.reason}")
+            cand_df = filter_card_pool_by_spec(
+                df, active_spec, exclude_ub=exclude_ub, exclude_banned=exclude_banned
+            )
+
+            if cand_df.empty:
+                st.info("条件に完全一致するカードが見つかりませんでした。")
+            else:
+                st.caption(f"{len(cand_df)} 件ヒット（上位50件を表示）")
+                st.dataframe(
+                    cand_df[["name", "mana cost", "type", "p/t", "text"]].head(50),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "name": "カード名",
+                        "mana cost": "マナ",
+                        "type": "タイプ",
+                        "p/t": "P/T",
+                        "text": st.column_config.TextColumn("効果テキスト", width="large"),
+                    },
+                )
+
+                pick_card = st.selectbox("候補カードの詳細確認・追加", cand_df["name"].head(50).tolist(), key="spec_pick")
+                pick_row = cand_df[cand_df["name"] == pick_card].iloc[0]
+                with st.expander(f"📖 {pick_card} の詳細", expanded=False):
+                    render_card_details(pick_row)
+
+                p1, p2, p3 = st.columns([2, 1, 1])
+                with p1:
+                    pick_qty = st.number_input("追加枚数", min_value=1, max_value=4, value=1, key="spec_qty")
+                with p2:
+                    st.write("")
+                    st.write("")
+                    if st.button("メイン追加", key="spec_add_main", use_container_width=True):
+                        st.session_state.deck.append({"name": pick_card, "count": pick_qty, "board": "main"})
+                        st.toast(f"メインに {pick_card} を追加しました", icon="✅")
+                        st.rerun()
+                with p3:
+                    st.write("")
+                    st.write("")
+                    if st.button("サイド追加", key="spec_add_side", use_container_width=True):
+                        st.session_state.deck.append({"name": pick_card, "count": pick_qty, "board": "side"})
+                        st.toast(f"サイドに {pick_card} を追加しました", icon="✅")
+                        st.rerun()
+
     # --- エクスポート（サイドボード対応） ---
+    st.divider()
     st.subheader("アリーナ用エクスポート")
     export_lines = [f"Format: {selected_format}", "", "Deck"]
     for _, row in main_df.iterrows():
@@ -465,6 +698,8 @@ if not deck_df.empty:
     if st.button("🗑️ デッキをすべてリセット", use_container_width=True):
         st.session_state.deck = []
         st.session_state.not_found_cards = []
+        st.session_state.pop("diagnosis", None)
+        st.session_state.pop("active_spec", None)
         st.session_state.pending_clear_search = True
         st.rerun()
 else:
@@ -588,6 +823,8 @@ with col_import:
 
                 st.session_state.deck = resolved_deck
                 st.session_state.not_found_cards = not_found_cards
+                st.session_state.pop("diagnosis", None)
+                st.session_state.pop("active_spec", None)
                 st.success(f"デッキを読み込みました！ (自動判定: {detected_format or '不明'})")
                 st.session_state.pending_clear_search = True
                 st.rerun()
