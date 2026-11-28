@@ -155,7 +155,10 @@ def diagnose_deck_with_gemini(
     format_name: str,
     user_note: str = "",
 ) -> DeckDiagnosis:
-    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    client = genai.Client(
+        api_key=st.secrets["GEMINI_API_KEY"],
+        http_options=types.HttpOptions(timeout=30_000),  # 30秒でタイムアウト
+    )
 
     system_instruction = """
 あなたはMTG（マジック：ザ・ギャザリング）の熟練デッキビルダー兼アナリストです。
