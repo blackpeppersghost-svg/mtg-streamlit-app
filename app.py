@@ -562,9 +562,14 @@ if not deck_df.empty:
     with col_m:
         model_choice = st.selectbox(
             "使用モデル",
-            options=["gemini-4-hydrogen", "gemini-4-neon"],
+            options=[
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-4-neon",
+            ],
             index=0,
-            help="無料枠で使えるのは Hydrogen です。Neon は有料API設定時のみ利用できます。",
+            help="混雑時は 3.8-flash などに切り替えると通ることがあります。",
         )
     with col_u1:
         st.write("")
