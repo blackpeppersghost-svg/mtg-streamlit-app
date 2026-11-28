@@ -148,24 +148,32 @@ class DeckDiagnosis(BaseModel):
     search_specs: List[SearchSpec] = Field(description="補強すべきカードのスペック要件（具体的なカード名は絶対に含めない）")
 
 
+FALLBACK_MODELS = [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+]
+
 def diagnose_deck_with_gemini(
     deck_payload: list,
     stats: dict,
     model_name: str,
     format_name: str,
     user_note: str = "",
-) -> DeckDiagnosis:
+) -> tuple[DeckDiagnosis, str]:
+    # 25秒でタイムアウトさせてハングを防ぐ
     client = genai.Client(
         api_key=st.secrets["GEMINI_API_KEY"],
-        http_options=types.HttpOptions(timeout=30_000),  # 30秒でタイムアウト
+        http_options=types.HttpOptions(timeout=25_000),
     )
 
     system_instruction = """
 あなたはMTG（マジック：ザ・ギャザリング）の熟練デッキビルダー兼アナリストです。
 以下のルールを厳守してデッキを診断してください。
 1. 渡されたデッキデータ（カードテキスト・枚数・集計値）のみを事実として扱うこと。
-2. 補強枠の提案（search_specs）において、具体的なカード名は絶対に挙げないこと。代わりに、必要な色（W/U/B/R/G）・最大マナ総量・英語のカードタイプ・オラクルテキストの英語キーワードのみを出力すること。
-3. 診断コメントや理由は日本語で簡潔かつ鋭く記述すること。
+2. 抽象的な一般論だけで終わらせず、必ずデッキ内の具体的なカード名を挙げて「どのカードとどのカードの役割が被っているか／噛み合っていないか」を指摘すること。
+3. 補強枠の提案（search_specs）において、具体的なカード名は絶対に挙げないこと。代わりに、必要な色（W/U/B/R/G）・最大マナ総量・英語のカードタイプ・オラクルテキストの英語キーワードのみを出力すること。
+4. 診断コメントや理由は日本語で簡潔かつ鋭く記述すること。
 """
 
     prompt = f"""
@@ -179,17 +187,35 @@ def diagnose_deck_with_gemini(
 {json.dumps(deck_payload, ensure_ascii=False, indent=2)}
 """
 
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=DeckDiagnosis,
-            temperature=0.2,
-        ),
-    )
-    return DeckDiagnosis.model_validate_json(response.text)
+    # 選択されたモデルを先頭に、フォールバック順のリストを作成
+    if model_name in FALLBACK_MODELS:
+        try_models = FALLBACK_MODELS[FALLBACK_MODELS.index(model_name):]
+    else:
+        try_models = [model_name] + FALLBACK_MODELS
+
+    last_error = None
+    for m in try_models:
+        try:
+            response = client.models.generate_content(
+                model=m,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    response_schema=DeckDiagnosis,
+                    temperature=0.2,
+                ),
+            )
+            return DeckDiagnosis.model_validate_json(response.text), m
+        except Exception as e:
+            last_error = e
+            # 認証エラーや課金エラー以外の混雑・タイムアウト等は次のモデルへ
+            err_str = str(e)
+            if any(code in err_str for code in ["503", "429", "504", "UNAVAILABLE", "DEADLINE_EXCEEDED", "timeout", "Timeout"]):
+                continue
+            raise
+
+    raise last_error
 
 
 def filter_card_pool_by_spec(
@@ -598,21 +624,28 @@ if not deck_df.empty:
                 "avg_cmc": round(avg_cmc, 2),
                 "mana_curve": {str(k): int(v) for k, v in curve_data.items()},
             }
-            with st.spinner(f"{model_choice} でデッキを診断中..."):
+            with st.spinner(f"{model_choice} でデッキを診断中（混雑時は自動切替）..."):
                 try:
-                    st.session_state["diagnosis"] = diagnose_deck_with_gemini(
+                    diag_result, used_model = diagnose_deck_with_gemini(
                         deck_payload=deck_payload,
                         stats=diag_stats,
                         model_name=model_choice,
                         format_name=selected_format,
                         user_note=user_note,
                     )
+                    st.session_state["diagnosis"] = diag_result
+                    st.session_state["used_model"] = used_model
                     st.session_state.pop("active_spec", None)
+                    if used_model != model_choice:
+                        st.toast(f"{model_choice} が混雑していたため {used_model} で診断しました", icon="⚡")
                 except Exception as e:
                     st.error(f"診断中にエラーが発生しました: {e}")
 
     if "diagnosis" in st.session_state:
         diag: DeckDiagnosis = st.session_state["diagnosis"]
+        used_m = st.session_state.get("used_model", "")
+        if used_m:
+            st.caption(f"診断モデル: `{used_m}`")
         st.markdown("#### 📋 全体評価")
         st.write(diag.summary)
 
