@@ -1,12 +1,11 @@
-import streamlit as st
 import pandas as pd
+import streamlit as st
 
 st.set_page_config(page_title="MTG Deckbuilder", layout="centered")
 
-# --- ★修正: クリーンなライトテーマ用カスタムCSS ---
+# --- クリーンなライトテーマ用カスタムCSS ---
 st.markdown("""
 <style>
-/* メインボタンに上品な影をつけ、ホバー時に少し浮かせる */
 button[kind="primary"] {
     box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
     transition: all 0.2s ease-in-out;
@@ -15,149 +14,163 @@ button[kind="primary"]:hover {
     box-shadow: 0 6px 12px rgba(0, 0, 0, 0.15);
     transform: translateY(-2px);
 }
-
-/* 指標（KPI）の数字をすっきり太字で強調（影は外してクリアに） */
 [data-testid="stMetricValue"] {
     font-weight: 700;
     font-size: 2.2rem !important;
     color: #111111;
 }
-
-/* エキスパンダー（詳細確認の折りたたみ枠）の枠線を淡いグレーに */
 [data-testid="stExpander"] {
     border-color: #E6E9EF;
     background-color: #FFFFFF;
     border-radius: 8px;
     box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
 }
-
-/* グラフの背景を透明にして白背景に馴染ませる */
 [data-testid="stVegaLiteChart"] {
     background-color: transparent;
 }
 </style>
 """, unsafe_allow_html=True)
-# ---------------------------------------------------
 
 # ==========================================
-# 1. ファイルIDの管理辞書
+# 1. ファイルIDの管理辞書（JSONL形式）
 # ==========================================
 FILE_IDS = {
-    "Standard": {
-        "w": "1HHl4CyA5l5V6pI_pWn1ErzlEtKfwtbTI",
-        "u": "1bFt3xcSLzjMC_btaBlcxPGJLUGo6MT-X",
-        "b": "1UyifeB-Zci-2Yy8FlHbY9ma-eONLhH_7",
-        "r": "1YcGpnANbRSUZvd2BzTqF0X1sdhCJhI4n",
-        "g": "1Tm34l9xgvF_YL6MWDq6ySXm4qF9BQ65a",
-        "multi": "1bvLgUHiNsWOQJ6oSfpuyUDg_M9ERjjgJ",
-        "colorless_lands": "1o0BpPmmFSFR_sFNuuWY_pKrBArR0tRYH"
-    },
-    "Pioneer": {
-        "w": "1dOSpbW02jTLuf9yt2qFAFhMxgMSQzz0i",
-        "u": "1pDozcxPXBadaT08bHXHl1AGgce8Ce6Qo",
-        "b": "1u2hW3XjvX6S7MdCfumNsjXJBqR6Xc7z1",
-        "r": "1C3L3kUAXbT5dJ5xH7oeyhaH_ww3bYclh",
-        "g": "1zcuj7QitpFkxzLoyZh9jdlVxU9aF8ttU",
-        "multi": "15EHV5AjN2aZ3OBGcGXZi5U31sYernqC6",
-        "colorless_lands": "1T_rbgVqsgGEi95GufujvQqT8v3toor2m"
-    },
-    "Modern": {
-        "w": "1p7Mr6AgDOX-AwIquH0h1XwwRgDdHd-bI",
-        "u": "1Z_0oS2sPBCiSBSyc-HaWBdjg2E4xp2ff",
-        "b": "1Hpz42xcULx-lEVypEeZyqAwYv3mCVy-n",
-        "r": "1YYM8HlZpaK10C1EC3EbRittZw-6CfOEV",
-        "g": "14fmAi912qt_naJfYyADoy5rDGJrQPmoy",
-        "multi": "1zzNcq_BTZR7cL1d92q69S3DoFjSbClqJ",
-        "colorless_lands": "1aC9ajINQ4tu62b0x05EHHyUmwVYGWuKJ"
-    }
+    "Standard": "1c3JpMSg0K2rgGS6IuVHTu5XUSviwljRr",
+    "Pioneer": "1unxrfCvzV9Jn2g51YWuZo5YW-Vtc9up-",
+    "Modern": "1lGTkextbokJXwSOIPiOVg4WYLLp_g_kT",
 }
 
+EXPECTED_COLS = [
+    "name", "mana cost", "mana value", "colors", "type",
+    "p/t", "loyalty", "text", "format status", "image url"
+]
+
+
 # ==========================================
-# 2. データの読み込み関数
+# 2. データの読み込み・カード名解決・連携データ生成
 # ==========================================
 @st.cache_data
-def load_data(format_name):
-    file_ids = FILE_IDS.get(format_name, {})
-    dfs = []
-    for key, file_id in file_ids.items():
-        if "のファイルID" in file_id: continue
-        try:
-            download_url = f"https://drive.google.com/uc?export=download&id={file_id}"
-            dfs.append(pd.read_csv(download_url))
-        except Exception:
-            pass
-            
-    if dfs:
-        combined_df = pd.concat(dfs, ignore_index=True)
-        combined_df.columns = combined_df.columns.str.lower()
-        return combined_df
-    else:
-        return pd.DataFrame(columns=["name", "type"]) 
+def load_data(format_name: str) -> pd.DataFrame:
+    file_id = FILE_IDS.get(format_name, "")
+    if not file_id:
+        return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
+
+    try:
+        download_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+        df = pd.read_json(download_url, lines=True)
+    except Exception as e:
+        st.error(f"カードデータの読み込みに失敗しました ({format_name}): {e}")
+        return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
+
+    df.columns = df.columns.str.strip().str.lower()
+
+    for col in EXPECTED_COLS:
+        if col not in df.columns:
+            df[col] = ""
+
+    # 文字列列の正規化
+    str_cols = ["name", "mana cost", "colors", "type", "p/t", "loyalty", "text", "format status", "image url"]
+    for col in str_cols:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+
+    # マナ総量を数値化
+    df["mana value"] = pd.to_numeric(df["mana value"], errors="coerce").fillna(0)
+
+    # 重複除去と突合用キー列の作成
+    df = df.drop_duplicates(subset=["name"], keep="first").reset_index(drop=True)
+    df["name_lower"] = df["name"].str.lower()
+    df["front_name_lower"] = df["name_lower"].str.split(" // ").str[0]
+    return df
+
+
+def resolve_card_name(raw_name: str, df: pd.DataFrame):
+    """入力されたカード名からDB上の正式名を取得（大文字小文字・両面カード対応）"""
+    if df.empty or not raw_name:
+        return None
+    q = raw_name.strip().lower()
+
+    # 1. 完全一致
+    exact = df[df["name_lower"] == q]
+    if not exact.empty:
+        return exact.iloc[0]["name"]
+
+    # 2. 両面・出来事・分割カードの表面名で一致
+    front = df[df["front_name_lower"] == q]
+    if not front.empty:
+        return front.iloc[0]["name"]
+
+    return None
+
+
+def build_deck_payload(deck_details: pd.DataFrame) -> list:
+    """次のステップ（Gemini API診断）に渡す1デッキ分の構造化データを作成"""
+    payload = []
+    for _, row in deck_details.iterrows():
+        payload.append({
+            "board": str(row.get("board", "main")),
+            "count": int(row.get("count", 1)),
+            "name": str(row.get("name", "")),
+            "mana_cost": str(row.get("mana cost", "")),
+            "mana_value": float(row.get("mana value", 0)),
+            "colors": str(row.get("colors", "")),
+            "type": str(row.get("type", "")),
+            "pt": str(row.get("p/t", "")),
+            "loyalty": str(row.get("loyalty", "")),
+            "format_status": str(row.get("format status", "")),
+            "text": str(row.get("text", "")),
+        })
+    return payload
+
 
 # ==========================================
 # カード詳細プレビューの共通表示関数
 # ==========================================
 def render_card_details(card_row):
-    # 列名の揺れに対応して安全に値を取得する内部関数
-    def get_val(possible_cols):
-        for col in possible_cols:
-            if col in card_row.index and pd.notna(card_row[col]) and str(card_row[col]).strip():
-                return card_row[col]
+    def get_val(col_name):
+        if col_name in card_row.index and pd.notna(card_row[col_name]) and str(card_row[col_name]).strip():
+            return str(card_row[col_name]).strip()
         return None
 
-    # 各種データを柔軟に取得
-    image_url = get_val(["image_uris_normal", "image_url", "image", "画像", "image_uri"])
-    cost_val = get_val(["mana_cost", "manacost", "mana cost", "マナコスト"])
-    cmc_val = get_val(["cmc", "mana value", "manavalue", "マナ総量", "mana_value"])
-    type_val = get_val(["type_line", "type", "タイプ", "card_type"])
-    text_val = get_val(["oracle_text", "text", "テキスト", "効果"])
-    power_val = get_val(["power", "p", "パワー"])
-    toughness_val = get_val(["toughness", "t", "タフネス"])
-    loyalty_val = get_val(["loyalty", "忠誠度"])
+    image_url = get_val("image url")
+    cost_val = get_val("mana cost")
+    cmc_val = card_row["mana value"] if "mana value" in card_row.index and pd.notna(card_row["mana value"]) else None
+    type_val = get_val("type")
+    pt_val = get_val("p/t")
+    loyalty_val = get_val("loyalty")
+    status_val = get_val("format status")
+    text_val = get_val("text")
 
-    # 画像がある場合は2カラム構成
     if image_url:
         col_img, col_info = st.columns([1, 2])
         with col_img:
-            st.image(str(image_url), use_container_width=True)
+            st.image(image_url, use_container_width=True)
         container = col_info
     else:
         container = st.container()
 
     with container:
-        # 基本情報（マナコスト・マナ総量・タイプ）
         meta_items = []
         if cost_val:
             meta_items.append(f"**マナコスト:** `{cost_val}`")
-        if cmc_val:
-            try:
-                cmc_display = int(float(cmc_val))
-            except ValueError:
-                cmc_display = cmc_val
-            meta_items.append(f"**マナ総量:** {cmc_display}")
+        if cmc_val is not None:
+            meta_items.append(f"**マナ総量:** {int(float(cmc_val))}")
         if type_val:
             meta_items.append(f"**タイプ:** {type_val}")
+        if pt_val:
+            meta_items.append(f"**P/T:** {pt_val}")
+        if loyalty_val:
+            meta_items.append(f"**初期忠誠度:** {loyalty_val}")
+        if status_val:
+            meta_items.append(f"**ステータス:** `{status_val}`")
 
         if meta_items:
             st.markdown("  \n".join(meta_items))
 
-        # 戦闘ステータス（P/T または 忠誠度）
-        combat_items = []
-        if power_val and toughness_val:
-            combat_items.append(f"**P/T:** {power_val}/{toughness_val}")
-        elif get_val(["pt", "p/t"]):
-            # "3/3" のように1列にまとまっている場合への備え
-            combat_items.append(f"**P/T:** {get_val(['pt', 'p/t'])}")
-            
-        if loyalty_val:
-            combat_items.append(f"**初期忠誠度:** {loyalty_val}")
-
-        if combat_items:
-            st.markdown("  \n".join(combat_items))
-
-        # 効果テキスト
         if text_val:
-            st.info(str(text_val))
+            st.info(text_val.replace("\n", "  \n"))
+        else:
+            st.caption("（効果テキストなし）")
+
 
 # ==========================================
 # 3. アプリケーションの状態管理
@@ -174,6 +187,9 @@ if "current_format" not in st.session_state:
 if "pending_clear_search" not in st.session_state:
     st.session_state.pending_clear_search = False
 
+if "not_found_cards" not in st.session_state:
+    st.session_state.not_found_cards = []
+
 if st.session_state.pending_format:
     st.session_state.current_format = st.session_state.pending_format
     st.session_state.pending_format = None
@@ -183,14 +199,17 @@ if st.session_state.pending_clear_search:
         st.session_state.search_query = ""
     st.session_state.pending_clear_search = False
 
+
 def clear_deck_on_format_change():
     st.session_state.pending_clear_search = True
     if st.session_state.get("skip_clear"):
         st.session_state.skip_clear = False
         return
     st.session_state.deck = []
+    st.session_state.not_found_cards = []
     st.session_state.current_format = st.session_state.format_selector
     st.toast("フォーマットが変更されたため、デッキをリセットしました。", icon="🔄")
+
 
 st.title("MTG Deckbuilder")
 
@@ -205,13 +224,13 @@ selected_format = st.selectbox(
     format_options,
     index=default_index,
     key="format_selector",
-    on_change=clear_deck_on_format_change
+    on_change=clear_deck_on_format_change,
 )
 
 df = load_data(selected_format)
 
 # ==========================================
-# 5. 検索・追加エリア（効果プレビュー対応）
+# 5. 検索・追加エリア（画像＆テキストプレビュー対応）
 # ==========================================
 st.header("🔍 カード検索")
 
@@ -225,28 +244,14 @@ else:
         if not results.empty:
             selected_card = st.selectbox("検索結果", results["name"].tolist())
             selected_row = results[results["name"] == selected_card].iloc[0]
-            
-            # --- ★追加: カード詳細プレビュー機能 ---
-            possible_text_cols = ["oracle_text", "text", "テキスト", "効果"]
-            text_col = next((col for col in possible_text_cols if col in df.columns), None)
-            possible_image_cols = ["image_uris_normal", "image_url", "image", "画像", "image_uri"]
-            image_col = next((col for col in possible_image_cols if col in df.columns), None)
 
-            # --- カード詳細プレビュー ---
-            with st.expander(f"📖 {selected_card} の詳細・効果を確認", expanded=False):
+            with st.expander(f"📖 {selected_card} の詳細・効果を確認", expanded=True):
                 render_card_details(selected_row)
-            # ---------------------------
-            # ------------------------------------
-            
-            is_basic_land = False
-            type_col_name = "type_line" if "type_line" in df.columns else "type"
-            if type_col_name in df.columns:
-                type_val = str(selected_row[type_col_name]).lower()
-                if "basic" in type_val and "land" in type_val:
-                    is_basic_land = True
-                
+
+            type_val = str(selected_row["type"]).lower()
+            is_basic_land = "basic" in type_val and "land" in type_val
             max_copies = 99 if is_basic_land else 4
-            
+
             col1, col2, col3 = st.columns([2, 1, 1])
             with col1:
                 add_count = st.number_input("枚数", min_value=1, max_value=max_copies, value=1)
@@ -277,58 +282,39 @@ st.divider()
 st.header("📊 ダッシュボード")
 deck_df = pd.DataFrame(st.session_state.deck)
 
-# 古いセッションデータとの互換性確保
 if not deck_df.empty and "board" not in deck_df.columns:
     deck_df["board"] = "main"
 
 if not deck_df.empty:
     deck_details = pd.merge(deck_df, df, on="name", how="left")
-    # 同じカードが複数回追加された場合の合算処理
     deck_details = deck_details.groupby(["name", "board"]).first().reset_index()
-    
-    # 既存の枚数合算ロジック
+
     counts = deck_df.groupby(["name", "board"])["count"].sum().reset_index()
     deck_details = pd.merge(deck_details.drop(columns=["count"]), counts, on=["name", "board"])
 
-    possible_type_cols = ["type_line", "type", "タイプ", "card_type"]
-    type_col = next((col for col in possible_type_cols if col in deck_details.columns), None)
-    possible_cmc_cols = ["cmc", "mana value", "manavalue", "マナ総量", "mana_value"]
-    cmc_col = next((col for col in possible_cmc_cols if col in deck_details.columns), None)
-    possible_cost_cols = ["mana_cost", "manacost", "mana cost", "マナコスト"]
-    cost_col = next((col for col in possible_cost_cols if col in deck_details.columns), None)
-
-    # ★ 追加：マナ総量（CMC）と名前順でソートする処理 ★
-    if cmc_col:
-        # CMCを数値化（数値変換できないエラー値は0扱い）
-        deck_details["sort_cmc"] = pd.to_numeric(deck_details[cmc_col], errors='coerce').fillna(0)
-    else:
-        deck_details["sort_cmc"] = 0
-        
-    # マナ総量（昇順） -> 名前（アルファベット順）の優先順位で並び替え
+    # マナ総量（昇順） -> 名前（アルファベット順）でソート
+    deck_details["sort_cmc"] = pd.to_numeric(deck_details["mana value"], errors="coerce").fillna(0)
     deck_details = deck_details.sort_values(by=["sort_cmc", "name"]).reset_index(drop=True)
 
     # カードタイプの分類（土地・クリーチャー・その他）
     deck_details["category"] = "other"
-    if type_col:
-        type_str = deck_details[type_col].fillna("").astype(str).str.lower()
-        deck_details.loc[type_str.str.contains("creature"), "category"] = "creature"
-        deck_details.loc[type_str.str.contains("land"), "category"] = "land"
+    type_str = deck_details["type"].fillna("").astype(str).str.lower()
+    deck_details.loc[type_str.str.contains("creature"), "category"] = "creature"
+    deck_details.loc[type_str.str.contains("land"), "category"] = "land"
 
-    # メインとサイドを分割
     main_df = deck_details[deck_details["board"] == "main"]
     side_df = deck_details[deck_details["board"] == "side"]
-    
-    # --- 機能③: デッキ適正（バリデーション）チェック ---
+
+    # --- デッキ適正（バリデーション）チェック ---
     st.subheader("⚖️ デッキ適正チェック")
     main_count = main_df["count"].sum() if not main_df.empty else 0
     side_count = side_df["count"].sum() if not side_df.empty else 0
-    
-    over_limit = []
-    if type_col:
-        deck_details["is_basic"] = deck_details[type_col].fillna("").astype(str).str.lower().apply(lambda x: "basic" in x and "land" in x)
-        # メイン・サイド合算での同名カード枚数チェック
-        totals = deck_details.groupby(["name", "is_basic"])["count"].sum().reset_index()
-        over_limit = totals[(~totals["is_basic"]) & (totals["count"] > 4)]["name"].tolist()
+
+    deck_details["is_basic"] = deck_details["type"].fillna("").astype(str).str.lower().apply(
+        lambda x: "basic" in x and "land" in x
+    )
+    totals = deck_details.groupby(["name", "is_basic"])["count"].sum().reset_index()
+    over_limit = totals[(~totals["is_basic"]) & (totals["count"] > 4)]["name"].tolist()
 
     if main_count > 0 and main_count < 60:
         st.warning(f"⚠️ メインボードが60枚未満です（現在 {main_count}枚）")
@@ -342,11 +328,11 @@ if not deck_df.empty:
     # --- KPIとマナカーブ（メインボードのみ集計） ---
     total_lands = main_df.loc[main_df["category"] == "land", "count"].sum() if not main_df.empty else 0
     total_spells = main_count - total_lands
-    
+
     spells_df = main_df[main_df["category"] != "land"].copy() if not main_df.empty else pd.DataFrame()
-    if total_spells > 0 and cmc_col and not spells_df.empty:
-        spells_df[cmc_col] = pd.to_numeric(spells_df[cmc_col], errors='coerce').fillna(0)
-        avg_cmc = (spells_df[cmc_col] * spells_df["count"]).sum() / total_spells
+    if total_spells > 0 and not spells_df.empty:
+        spells_df["mana value"] = pd.to_numeric(spells_df["mana value"], errors="coerce").fillna(0)
+        avg_cmc = (spells_df["mana value"] * spells_df["count"]).sum() / total_spells
     else:
         avg_cmc = 0.0
 
@@ -357,47 +343,75 @@ if not deck_df.empty:
     col4.metric("平均マナ総量", f"{avg_cmc:.2f}")
 
     st.subheader("📈 マナカーブ（メインボード / 土地を除く）")
-    if not spells_df.empty and cmc_col:
-        spells_df["numeric_cmc"] = spells_df[cmc_col].astype(int)
+    if not spells_df.empty:
+        spells_df["numeric_cmc"] = spells_df["mana value"].astype(int)
         spells_df["マナ総量"] = spells_df["numeric_cmc"].apply(lambda x: min(x, 7))
         curve_data = spells_df.groupby("マナ総量")["count"].sum().to_dict()
         fixed_bins = ["0", "1", "2", "3", "4", "5", "6", "7+"]
         fixed_counts = [curve_data.get(i, 0) for i in range(8)]
         st.bar_chart(pd.DataFrame({"マナ総量": fixed_bins, "count": fixed_counts}).set_index("マナ総量"))
 
-    # --- 機能②: デッキリストの「タイプ別」分割表示と編集 ---
+    # --- デッキリストとテキスト確認 ---
     st.subheader("📋 デッキリスト（枚数変更・削除）")
-    
-    # --- デッキ内カードの詳細プレビュー ---
+
+    if st.session_state.not_found_cards:
+        st.warning(
+            f"DBからテキストを取得できなかったカード: {', '.join(st.session_state.not_found_cards)}"
+        )
+
+    # Gemini連携用の1デッキ分データを生成して保持
+    deck_payload = build_deck_payload(deck_details)
+    st.session_state["deck_payload"] = deck_payload
+
+    with st.expander("📄 取得済みカードテキスト一覧（Gemini連携用データ確認）", expanded=False):
+        preview_df = pd.DataFrame(deck_payload)[
+            ["board", "count", "name", "mana_cost", "mana_value", "colors", "type", "pt", "format_status", "text"]
+        ]
+        st.dataframe(
+            preview_df,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "board": "枠",
+                "count": "枚数",
+                "name": "カード名",
+                "mana_cost": "マナ",
+                "mana_value": "総量",
+                "colors": "色",
+                "type": "タイプ",
+                "pt": "P/T",
+                "format_status": "ステータス",
+                "text": st.column_config.TextColumn("効果テキスト", width="large"),
+            },
+        )
+
     deck_card_names = deck_details["name"].unique().tolist()
     if deck_card_names:
         with st.expander("🔍 デッキ内のカード詳細・効果を確認"):
             preview_card = st.selectbox("確認したいカードを選択", deck_card_names, key="preview_deck_card")
             preview_row = deck_details[deck_details["name"] == preview_card].iloc[0]
             render_card_details(preview_row)
-    # ------------------------------------
-    
-    # 編集用グリッドを描画する共通関数
+
     def draw_editor(df_subset):
-        if df_subset.empty: return pd.DataFrame()
+        if df_subset.empty:
+            return pd.DataFrame()
         df_subset = df_subset.copy()
         df_subset["delete"] = False
-        cols_to_show = ["delete", "count", "name"] + ([type_col] if type_col else []) + ([cost_col] if cost_col else [])
+        cols_to_show = ["delete", "count", "name", "type", "mana cost"]
         return st.data_editor(
             df_subset[cols_to_show],
             column_config={
                 "delete": st.column_config.CheckboxColumn("削除", default=False),
                 "count": st.column_config.NumberColumn("枚数", min_value=1, max_value=99, step=1),
-                "name": st.column_config.TextColumn("name", disabled=True)
+                "name": st.column_config.TextColumn("カード名", disabled=True),
             },
-            disabled=["name", type_col, cost_col],
+            disabled=["name", "type", "mana cost"],
             hide_index=True,
-            use_container_width=True
+            use_container_width=True,
         )
 
-    # タブでメインとサイドを分割
     tab_main, tab_side = st.tabs(["メインボード", "サイドボード"])
-    
+
     with tab_main:
         if main_df.empty:
             st.info("メインボードにカードがありません。")
@@ -409,7 +423,7 @@ if not deck_df.empty:
             edited_creatures = draw_editor(main_df[main_df["category"] == "creature"])
             st.write("🔥 **その他の呪文**")
             edited_others = draw_editor(main_df[main_df["category"] == "other"])
-            
+
     with tab_side:
         if side_df.empty:
             st.info("サイドボードにカードがありません。")
@@ -417,7 +431,6 @@ if not deck_df.empty:
         else:
             edited_side = draw_editor(side_df)
 
-    # 編集結果を回収する関数
     def collect_edits(df_editor, board_name):
         res = []
         if not df_editor.empty:
@@ -440,17 +453,18 @@ if not deck_df.empty:
     export_lines = [f"Format: {selected_format}", "", "Deck"]
     for _, row in main_df.iterrows():
         export_lines.append(f"{row['count']} {row['name']}")
-        
+
     if not side_df.empty:
         export_lines.extend(["", "Sideboard"])
         for _, row in side_df.iterrows():
             export_lines.append(f"{row['count']} {row['name']}")
-            
+
     export_text = "\n".join(export_lines)
     st.code(export_text, language="text")
-    
+
     if st.button("🗑️ デッキをすべてリセット", use_container_width=True):
         st.session_state.deck = []
+        st.session_state.not_found_cards = []
         st.session_state.pending_clear_search = True
         st.rerun()
 else:
@@ -470,11 +484,11 @@ with col_export:
     if not deck_df.empty:
         st.download_button(
             label="テキストファイルとして保存",
-            data=export_text, 
+            data=export_text,
             file_name="my_deck.txt",
             mime="text/plain",
             type="primary",
-            use_container_width=True
+            use_container_width=True,
         )
         st.info("MTGアリーナ互換の形式で保存されます。")
     else:
@@ -483,82 +497,97 @@ with col_export:
 with col_import:
     st.subheader("📥 読み込み (自動判定)")
     import_text = st.text_area("テキストを貼り付け", height=150)
-    
+
     if st.button("テキストからデッキを復元", use_container_width=True):
         if import_text.strip():
             new_deck = []
             detected_format = None
-            
-            current_board = "main" # 読み込み時の初期ボード
-            empty_line_count = 0   # 連続する空行をカウント
-            has_main_cards = False # メインボードにカードが追加されたか
-            
-            for line in import_text.split('\n'):
+
+            current_board = "main"
+            empty_line_count = 0
+            has_main_cards = False
+
+            for line in import_text.split("\n"):
                 line = line.strip()
                 if not line:
-                    # 空行を見つけたらカウントアップして次へ
                     empty_line_count += 1
                     continue
-                
+
                 line_lower = line.lower()
-                
-                # フォーマットタグの検知
+
                 if line_lower.startswith("format:"):
                     fmt_str = line_lower.split(":", 1)[1].strip()
-                    if "standard" in fmt_str: detected_format = "Standard"
-                    elif "pioneer" in fmt_str: detected_format = "Pioneer"
-                    elif "modern" in fmt_str: detected_format = "Modern"
+                    if "standard" in fmt_str:
+                        detected_format = "Standard"
+                    elif "pioneer" in fmt_str:
+                        detected_format = "Pioneer"
+                    elif "modern" in fmt_str:
+                        detected_format = "Modern"
                     empty_line_count = 0
                     continue
-                    
-                # ボード切り替えタグの検知（明示的なヘッダーがある場合）
+
                 clean_line = line_lower.strip("[]【】/:- ")
-                if clean_line in ["deck", "commander", "maindeck", "デッキ", "メインボード", "メイン", "統率者"] or line_lower.startswith("// main"):
+                if (
+                    clean_line in ["deck", "commander", "maindeck", "デッキ", "メインボード", "メイン", "統率者"]
+                    or line_lower.startswith("// main")
+                ):
                     current_board = "main"
                     empty_line_count = 0
                     continue
-                    
+
                 if clean_line in ["sideboard", "side", "サイドボード", "サイド"] or line_lower.startswith("// side"):
                     current_board = "side"
                     empty_line_count = 0
                     continue
-                
-                # カード行の解析
+
                 parts = line.split(" ", 1)
                 if len(parts) == 2 and parts[0].isdigit():
-                    # ★最強の空行判定ロジック★
-                    # すでにメインデッキの読み込みが進んでいる状態で、1行以上の空行を挟んで
-                    # 新たなカードが出現した場合、自動的に「サイドボード」とみなす
                     if has_main_cards and current_board == "main" and empty_line_count >= 1:
                         current_board = "side"
-                        
+
                     raw_name = parts[1].strip()
                     card_name = raw_name.split(" (")[0] if " (" in raw_name else raw_name
-                    
+
                     new_deck.append({"name": card_name, "count": int(parts[0]), "board": current_board})
-                    
+
                     if current_board == "main":
                         has_main_cards = True
-                        
-                # 何かしらの文字（カード名や謎のコメント）を処理したら空行カウントをリセット
+
                 empty_line_count = 0
-            
-            # --- 以下は既存の復元処理と同じ ---
+
             if new_deck:
                 if not detected_format:
-                    card_names = [card["name"].lower() for card in new_deck]
+                    card_names_lower = [card["name"].lower() for card in new_deck]
                     for check_fmt in ["Standard", "Pioneer", "Modern"]:
                         temp_df = load_data(check_fmt)
                         if not temp_df.empty:
-                            temp_cards = set(temp_df["name"].str.lower().tolist())
-                            if all(name in temp_cards for name in card_names):
+                            valid_names = set(temp_df["name_lower"]).union(set(temp_df["front_name_lower"]))
+                            if all(name in valid_names for name in card_names_lower):
                                 detected_format = check_fmt
                                 break
-                                
+
+                target_fmt = detected_format or st.session_state.current_format
+                target_df = load_data(target_fmt)
+
+                resolved_deck = []
+                not_found_cards = []
+                for card in new_deck:
+                    resolved_name = resolve_card_name(card["name"], target_df)
+                    if resolved_name:
+                        resolved_deck.append({
+                            "name": resolved_name,
+                            "count": card["count"],
+                            "board": card["board"],
+                        })
+                    else:
+                        resolved_deck.append(card)
+                        not_found_cards.append(card["name"])
+
                 if detected_format and detected_format != st.session_state.current_format:
                     st.session_state.pending_format = detected_format
-                    
-                st.session_state.deck = new_deck
+
+                st.session_state.deck = resolved_deck
+                st.session_state.not_found_cards = not_found_cards
                 st.success(f"デッキを読み込みました！ (自動判定: {detected_format or '不明'})")
                 st.session_state.pending_clear_search = True
                 st.rerun()
