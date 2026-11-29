@@ -598,7 +598,7 @@ if not deck_df.empty:
                 "gemini-4-neon",
             ],
             index=0,
-            help="混雑時は 3.8-flash などに切り替えると通ることがあります。",
+            help="無料枠で使えるのは Hydrogen / 3.8-flash / 3.5-flash-lite です。Neon は有料API設定時のみ利用できます。",
         )
     with col_u1:
         st.write("")
@@ -624,15 +624,20 @@ if not deck_df.empty:
                 "avg_cmc": round(avg_cmc, 2),
                 "mana_curve": {str(k): int(v) for k, v in curve_data.items()},
             }
-            with st.spinner(f"{model_choice} でデッキを診断中（混雑時は自動切替）..."):
+            with st.spinner(f"{model_choice} でデッキを診断中..."):
                 try:
-                    diag_result, used_model = diagnose_deck_with_gemini(
+                    res = diagnose_deck_with_gemini(
                         deck_payload=deck_payload,
                         stats=diag_stats,
                         model_name=model_choice,
                         format_name=selected_format,
                         user_note=user_note,
                     )
+                    if isinstance(res, tuple):
+                        diag_result, used_model = res
+                    else:
+                        diag_result, used_model = res, model_choice
+
                     st.session_state["diagnosis"] = diag_result
                     st.session_state["used_model"] = used_model
                     st.session_state.pop("active_spec", None)
@@ -721,153 +726,303 @@ if not deck_df.empty:
                         st.toast(f"サイドに {pick_card} を追加しました", icon="✅")
                         st.rerun()
 
+    # ==========================================
+    # ★ Geminiチャット連携（Proプラン上位モデル用）
+    # ==========================================
+    st.divider()
+    st.subheader("💬 Geminiチャット連携（上位モデル診断 ＆ DB検索）")
+
+    tab_copy, tab_paste = st.tabs(["1. チャットへ渡すデータをコピー", "2. 返ってきた検索JSONでDB検索"])
+
+    # --- タブ1: チャット貼り付け用プロンプト生成 ---
+    with tab_copy:
+        chat_note = st.text_input(
+            "チャットで相談したいこと（任意）",
+            placeholder="例：対アグロの序盤がキツい。辛口で改善案を出して。",
+            key="chat_export_note",
+        )
+
+        chat_stats = {
+            "format": selected_format,
+            "main_count": int(main_count),
+            "side_count": int(side_count),
+            "land_count": int(total_lands),
+            "spell_count": int(total_spells),
+            "avg_cmc": round(avg_cmc, 2),
+            "mana_curve": {str(k): int(v) for k, v in curve_data.items()},
+        }
+
+        chat_prompt = f"""以下のMTGデッキデータ（正確なオラクルテキスト付き）を元に、熟練ビルダーとして辛口で診断してください。
+        
+        【ルール】
+        1. 渡されたデッキデータのみを事実として扱うこと。
+        2. 抽象論ではなく、デッキ内の具体的なカード名を挙げて「抜く・減らす候補」と理由を指摘すること。
+        3. 補強枠の提案では具体的なカード名を捏造せず、最後に以下のJSON形式で「アプリ検索用の条件（search_specs）」を出力すること。
+        
+        【相談内容】
+        {chat_note if chat_note.strip() else "総合的に診断してほしい"}
+        
+        【出力してほしい検索用JSONの形式】
+        ```json
+        [
+          {{
+            "reason": "補強すべき理由（日本語）",
+            "colors": ["W", "B"],
+            "max_cmc": 2,
+            "card_type": "Instant",
+            "keywords": ["exile", "destroy"]
+          }}
+        ]
+        【デッキ集計データ】
+        {json.dumps(chat_stats, ensure_ascii=False, indent=2)}
+        
+        【採用カード一覧】
+        {json.dumps(deck_payload, ensure_ascii=False, indent=2)}
+        """
+        st.caption("右上のコピーボタンを押し、そのままGeminiチャットに貼り付けてください。")
+        st.code(chat_prompt, language="markdown")
+        
+    # --- タブ2: チャットから返ってきた検索JSONを貼ってDB検索 ---
+    with tab_paste:
+        c_ub, c_ban = st.columns(2)
+        with c_ub:
+            chat_exclude_ub = st.checkbox("UB除外", value=True, key="chat_ex_ub")
+        with c_ban:
+            chat_exclude_banned = st.checkbox("禁止除外", value=True, key="chat_ex_ban")
+    
+        pasted_json = st.text_area(
+            "Geminiチャットが出力した検索用JSONを貼り付け",
+            height=180,
+            placeholder='[\n  {\n    "reason": "対アグロ用の軽量除去",\n    "colors": ["B"],\n    "max_cmc": 2,\n    "card_type": "Instant",\n    "keywords": ["destroy", "exile"]\n  }\n]',
+            key="pasted_spec_json",
+        )
+    
+        if st.button("🔎 貼り付けた条件を読み込む", type="primary", use_container_width=True):
+            if pasted_json.strip():
+                try:
+                    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", pasted_json.strip(), flags=re.MULTILINE)
+                    raw_data = json.loads(cleaned)
+                    if isinstance(raw_data, dict):
+                        raw_data = [raw_data]
+                    parsed_specs = [SearchSpec.model_validate(item) for item in raw_data]
+                    st.session_state["chat_specs"] = parsed_specs
+                    st.session_state.pop("active_chat_spec", None)
+                    st.success(f"{len(parsed_specs)} 件の検索条件を読み込みました！")
+                except Exception as e:
+                    st.error(f"JSONの読み込みに失敗しました: {e}")
+    
+        if "chat_specs" in st.session_state:
+            for idx, spec in enumerate(st.session_state["chat_specs"]):
+                with st.expander(f"補強案 {idx + 1}: {spec.reason}", expanded=True):
+                    st.caption(
+                        f"色: `{spec.colors or ['無色']}` / 最大総量: `{spec.max_cmc}` / "
+                        f"タイプ: `{spec.card_type or '指定なし'}` / キーワード: `{spec.keywords}`"
+                    )
+                    if st.button("この条件で最新DBを検索", key=f"chat_spec_btn_{idx}"):
+                        st.session_state["active_chat_spec"] = spec
+    
+        if "active_chat_spec" in st.session_state:
+            active_spec: SearchSpec = st.session_state["active_chat_spec"]
+            st.markdown(f"##### 検索結果：{active_spec.reason}")
+            cand_df = filter_card_pool_by_spec(
+                df, active_spec, exclude_ub=chat_exclude_ub, exclude_banned=chat_exclude_banned
+            )
+    
+            if cand_df.empty:
+                st.info("条件に一致するカードが見つかりませんでした。")
+            else:
+                st.caption(f"{len(cand_df)} 件ヒット（上位50件を表示）")
+                st.dataframe(
+                    cand_df[["name", "mana cost", "type", "p/t", "text"]].head(50),
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        "name": "カード名",
+                        "mana cost": "マナ",
+                        "type": "タイプ",
+                        "p/t": "P/T",
+                        "text": st.column_config.TextColumn("効果テキスト", width="large"),
+                    },
+                )
+    
+                pick_card = st.selectbox(
+                    "候補カードの詳細確認・追加",
+                    cand_df["name"].head(50).tolist(),
+                    key="chat_spec_pick",
+                )
+                pick_row = cand_df[cand_df["name"] == pick_card].iloc[0]
+                with st.expander(f"📖 {pick_card} の詳細", expanded=False):
+                    render_card_details(pick_row)
+    
+                p1, p2, p3 = st.columns([2, 1, 1])
+                with p1:
+                    pick_qty = st.number_input("追加枚数", min_value=1, max_value=4, value=1, key="chat_spec_qty")
+                with p2:
+                    st.write("")
+                    st.write("")
+                    if st.button("メイン追加", key="chat_add_main", use_container_width=True):
+                        st.session_state.deck.append({"name": pick_card, "count": pick_qty, "board": "main"})
+                        st.toast(f"メインに {pick_card} を追加しました", icon="✅")
+                        st.rerun()
+                with p3:
+                    st.write("")
+                    st.write("")
+                    if st.button("サイド追加", key="chat_add_side", use_container_width=True):
+                        st.session_state.deck.append({"name": pick_card, "count": pick_qty, "board": "side"})
+                        st.toast(f"サイドに {pick_card} を追加しました", icon="✅")
+                        st.rerun()
+    
     # --- エクスポート（サイドボード対応） ---
     st.divider()
     st.subheader("アリーナ用エクスポート")
     export_lines = [f"Format: {selected_format}", "", "Deck"]
     for _, row in main_df.iterrows():
         export_lines.append(f"{row['count']} {row['name']}")
-
+    
     if not side_df.empty:
         export_lines.extend(["", "Sideboard"])
         for _, row in side_df.iterrows():
             export_lines.append(f"{row['count']} {row['name']}")
-
+    
     export_text = "\n".join(export_lines)
     st.code(export_text, language="text")
-
+    
     if st.button("🗑️ デッキをすべてリセット", use_container_width=True):
         st.session_state.deck = []
         st.session_state.not_found_cards = []
         st.session_state.pop("diagnosis", None)
         st.session_state.pop("active_spec", None)
+        st.session_state.pop("chat_specs", None)
+        st.session_state.pop("active_chat_spec", None)
         st.session_state.pending_clear_search = True
         st.rerun()
-else:
+    else:
     st.info("上の検索バーからカードを追加してください。")
+    
+    st.divider()
 
-st.divider()
-
-# ==========================================
-# 7. デッキの保存・読み込みエリア
-# ==========================================
+==========================================
+7. デッキの保存・読み込みエリア
+==========================================
 st.header("💾 デッキの保存・読み込み")
 
 col_import, col_export = st.columns(2)
 
 with col_export:
-    st.subheader("📤 保存 (ダウンロード)")
-    if not deck_df.empty:
-        st.download_button(
-            label="テキストファイルとして保存",
-            data=export_text,
-            file_name="my_deck.txt",
-            mime="text/plain",
-            type="primary",
-            use_container_width=True,
-        )
-        st.info("MTGアリーナ互換の形式で保存されます。")
-    else:
-        st.info("デッキが空です。")
+st.subheader("📤 保存 (ダウンロード)")
+if not deck_df.empty:
+st.download_button(
+label="テキストファイルとして保存",
+data=export_text,
+file_name="my_deck.txt",
+mime="text/plain",
+type="primary",
+use_container_width=True,
+)
+st.info("MTGアリーナ互換の形式で保存されます。")
+else:
+st.info("デッキが空です。")
 
 with col_import:
-    st.subheader("📥 読み込み (自動判定)")
-    import_text = st.text_area("テキストを貼り付け", height=150)
+st.subheader("📥 読み込み (自動判定)")
+import_text = st.text_area("テキストを貼り付け", height=150)
 
-    if st.button("テキストからデッキを復元", use_container_width=True):
-        if import_text.strip():
-            new_deck = []
-            detected_format = None
+if st.button("テキストからデッキを復元", use_container_width=True):
+    if import_text.strip():
+        new_deck = []
+        detected_format = None
 
-            current_board = "main"
-            empty_line_count = 0
-            has_main_cards = False
+        current_board = "main"
+        empty_line_count = 0
+        has_main_cards = False
 
-            for line in import_text.split("\n"):
-                line = line.strip()
-                if not line:
-                    empty_line_count += 1
-                    continue
+        for line in import_text.split("\n"):
+            line = line.strip()
+            if not line:
+                empty_line_count += 1
+                continue
 
-                line_lower = line.lower()
+            line_lower = line.lower()
 
-                if line_lower.startswith("format:"):
-                    fmt_str = line_lower.split(":", 1)[1].strip()
-                    if "standard" in fmt_str:
-                        detected_format = "Standard"
-                    elif "pioneer" in fmt_str:
-                        detected_format = "Pioneer"
-                    elif "modern" in fmt_str:
-                        detected_format = "Modern"
-                    empty_line_count = 0
-                    continue
-
-                clean_line = line_lower.strip("[]【】/:- ")
-                if (
-                    clean_line in ["deck", "commander", "maindeck", "デッキ", "メインボード", "メイン", "統率者"]
-                    or line_lower.startswith("// main")
-                ):
-                    current_board = "main"
-                    empty_line_count = 0
-                    continue
-
-                if clean_line in ["sideboard", "side", "サイドボード", "サイド"] or line_lower.startswith("// side"):
-                    current_board = "side"
-                    empty_line_count = 0
-                    continue
-
-                parts = line.split(" ", 1)
-                if len(parts) == 2 and parts[0].isdigit():
-                    if has_main_cards and current_board == "main" and empty_line_count >= 1:
-                        current_board = "side"
-
-                    raw_name = parts[1].strip()
-                    card_name = raw_name.split(" (")[0] if " (" in raw_name else raw_name
-
-                    new_deck.append({"name": card_name, "count": int(parts[0]), "board": current_board})
-
-                    if current_board == "main":
-                        has_main_cards = True
-
+            if line_lower.startswith("format:"):
+                fmt_str = line_lower.split(":", 1)[1].strip()
+                if "standard" in fmt_str:
+                    detected_format = "Standard"
+                elif "pioneer" in fmt_str:
+                    detected_format = "Pioneer"
+                elif "modern" in fmt_str:
+                    detected_format = "Modern"
                 empty_line_count = 0
+                continue
 
-            if new_deck:
-                if not detected_format:
-                    card_names_lower = [card["name"].lower() for card in new_deck]
-                    for check_fmt in ["Standard", "Pioneer", "Modern"]:
-                        temp_df = load_data(check_fmt)
-                        if not temp_df.empty:
-                            valid_names = set(temp_df["name_lower"]).union(set(temp_df["front_name_lower"]))
-                            if all(name in valid_names for name in card_names_lower):
-                                detected_format = check_fmt
-                                break
+            clean_line = line_lower.strip("[]【】/:- ")
+            if (
+                clean_line in ["deck", "commander", "maindeck", "デッキ", "メインボード", "メイン", "統率者"]
+                or line_lower.startswith("// main")
+            ):
+                current_board = "main"
+                empty_line_count = 0
+                continue
 
-                target_fmt = detected_format or st.session_state.current_format
-                target_df = load_data(target_fmt)
+            if clean_line in ["sideboard", "side", "サイドボード", "サイド"] or line_lower.startswith("// side"):
+                current_board = "side"
+                empty_line_count = 0
+                continue
 
-                resolved_deck = []
-                not_found_cards = []
-                for card in new_deck:
-                    resolved_name = resolve_card_name(card["name"], target_df)
-                    if resolved_name:
-                        resolved_deck.append({
-                            "name": resolved_name,
-                            "count": card["count"],
-                            "board": card["board"],
-                        })
-                    else:
-                        resolved_deck.append(card)
-                        not_found_cards.append(card["name"])
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                if has_main_cards and current_board == "main" and empty_line_count >= 1:
+                    current_board = "side"
 
-                if detected_format and detected_format != st.session_state.current_format:
-                    st.session_state.pending_format = detected_format
+                raw_name = parts[1].strip()
+                card_name = raw_name.split(" (")[0] if " (" in raw_name else raw_name
 
-                st.session_state.deck = resolved_deck
-                st.session_state.not_found_cards = not_found_cards
-                st.session_state.pop("diagnosis", None)
-                st.session_state.pop("active_spec", None)
-                st.success(f"デッキを読み込みました！ (自動判定: {detected_format or '不明'})")
-                st.session_state.pending_clear_search = True
-                st.rerun()
-            else:
-                st.error("読み込めるカードが見つかりませんでした。")
+                new_deck.append({"name": card_name, "count": int(parts[0]), "board": current_board})
+
+                if current_board == "main":
+                    has_main_cards = True
+
+            empty_line_count = 0
+
+        if new_deck:
+            if not detected_format:
+                card_names_lower = [card["name"].lower() for card in new_deck]
+                for check_fmt in ["Standard", "Pioneer", "Modern"]:
+                    temp_df = load_data(check_fmt)
+                    if not temp_df.empty:
+                        valid_names = set(temp_df["name_lower"]).union(set(temp_df["front_name_lower"]))
+                        if all(name in valid_names for name in card_names_lower):
+                            detected_format = check_fmt
+                            break
+
+            target_fmt = detected_format or st.session_state.current_format
+            target_df = load_data(target_fmt)
+
+            resolved_deck = []
+            not_found_cards = []
+            for card in new_deck:
+                resolved_name = resolve_card_name(card["name"], target_df)
+                if resolved_name:
+                    resolved_deck.append({
+                        "name": resolved_name,
+                        "count": card["count"],
+                        "board": card["board"],
+                    })
+                else:
+                    resolved_deck.append(card)
+                    not_found_cards.append(card["name"])
+
+            if detected_format and detected_format != st.session_state.current_format:
+                st.session_state.pending_format = detected_format
+
+            st.session_state.deck = resolved_deck
+            st.session_state.not_found_cards = not_found_cards
+            st.session_state.pop("diagnosis", None)
+            st.session_state.pop("active_spec", None)
+            st.session_state.pop("chat_specs", None)
+            st.session_state.pop("active_chat_spec", None)
+            st.success(f"デッキを読み込みました！ (自動判定: {detected_format or '不明'})")
+            st.session_state.pending_clear_search = True
+            st.rerun()
+        else:
+            st.error("読み込めるカードが見つかりませんでした。")
