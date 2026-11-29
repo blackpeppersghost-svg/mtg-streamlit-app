@@ -1,5 +1,7 @@
+import io
 import json
 import re
+import urllib.request
 from typing import List, Optional
 
 import pandas as pd
@@ -69,8 +71,14 @@ def load_data(format_name: str) -> pd.DataFrame:
         return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
 
     try:
-        download_url = f"[https://drive.google.com/uc?export=download&id=](https://drive.google.com/uc?export=download&id=){file_id}"
-        df = pd.read_json(download_url, lines=True)
+        download_url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+        req = urllib.request.Request(download_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            raw_text = response.read().decode("utf-8")
+        df = pd.read_json(io.StringIO(raw_text), lines=True)
+    except Exception as e:
+        st.error(f"カードデータの読み込みに失敗しました ({format_name}): {e}")
+        return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
     except Exception as e:
         st.error(f"カードデータの読み込みに失敗しました ({format_name}): {e}")
         return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
