@@ -894,8 +894,9 @@ if not deck_df.empty:
             f"【デッキ集計データ】\n{json.dumps(chat_stats, ensure_ascii=False, indent=2)}\n\n"
             f"【採用カード一覧】\n{json.dumps(deck_payload, ensure_ascii=False, indent=2)}\n"
         )
-        st.caption("Step 1のファイルをGeminiチャットに添付し、下のプロンプトを右上のコピーボタンから貼り付けて送信してください。")
-        st.code(chat_prompt, language="markdown")
+        with st.expander("📋 診断用プロンプトを表示・コピー", expanded=False):
+            st.caption("Step 1のファイルをGeminiチャットに添付し、右上のコピーボタンから貼り付けて送信してください。")
+            st.code(chat_prompt, language="markdown")
 
     with tab_paste:
         c_ub, c_ban = st.columns(2)
@@ -1005,7 +1006,8 @@ if not deck_df.empty:
             export_lines.append(f"{row['count']} {row['name']}")
 
     export_text = "\n".join(export_lines)
-    st.code(export_text, language="text")
+    with st.expander("📋 アリーナ用エクスポートを表示・コピー", expanded=False):
+        st.code(export_text, language="text")
 
     if st.button("🗑️ デッキをすべてリセット", use_container_width=True):
         st.session_state.deck = []
