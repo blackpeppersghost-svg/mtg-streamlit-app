@@ -60,6 +60,8 @@ FALLBACK_MODELS = [
     "gemini-3.5-flash-lite",
 ]
 
+WUBRG_ORDER = ["W", "U", "B", "R", "G"]
+
 
 # ==========================================
 # 2. データの読み込み・カード名解決・連携データ生成
@@ -76,9 +78,6 @@ def load_data(format_name: str) -> pd.DataFrame:
         with urllib.request.urlopen(req, timeout=30) as response:
             raw_text = response.read().decode("utf-8")
         df = pd.read_json(io.StringIO(raw_text), lines=True)
-    except Exception as e:
-        st.error(f"カードデータの読み込みに失敗しました ({format_name}): {e}")
-        return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
     except Exception as e:
         st.error(f"カードデータの読み込みに失敗しました ({format_name}): {e}")
         return pd.DataFrame(columns=EXPECTED_COLS + ["name_lower", "front_name_lower"])
@@ -136,6 +135,85 @@ def build_deck_payload(deck_details: pd.DataFrame) -> list:
             "text": str(row.get("text", "")),
         })
     return payload
+
+
+def detect_deck_colors(deck_details: pd.DataFrame) -> list[str]:
+    """現在のデッキに含まれている色（W/U/B/R/G）を自動抽出"""
+    found = set()
+    if "colors" in deck_details.columns:
+        for c_str in deck_details["colors"].dropna().astype(str):
+            for c in c_str.split(","):
+                c = c.strip().upper()
+                if c in WUBRG_ORDER:
+                    found.add(c)
+    return [c for c in WUBRG_ORDER if c in found]
+
+
+def build_lightweight_pool_jsonl(
+    df: pd.DataFrame,
+    target_colors: list[str],
+    exclude_ub: bool = True,
+    exclude_banned: bool = True,
+    filter_offcolor_lands: bool = True,
+) -> tuple[str, int]:
+    """チャット添付用の超軽量JSONL（デッキ色＋無色/土地、Legalのみ、Image URL除外）を生成"""
+    filtered = df.copy()
+
+    if exclude_banned:
+        filtered = filtered[filtered["format status"].str.lower() != "banned"]
+    if exclude_ub:
+        filtered = filtered[filtered["format status"].str.lower() != "universes beyond"]
+
+    allowed = {c.upper() for c in target_colors}
+
+    def row_matches(row) -> bool:
+        color_str = str(row["colors"]).strip()
+        type_str = str(row["type"]).lower()
+        text_str = str(row["text"])
+
+        # 色を持つカード：指定色に完全に収まるものだけ残す
+        if color_str:
+            card_colors = {c.strip().upper() for c in color_str.split(",") if c.strip()}
+            return card_colors.issubset(allowed)
+
+        # 土地カード：他色専用土地を省くオプション
+        if "land" in type_str:
+            if not filter_offcolor_lands or not allowed:
+                return True
+            mana_symbols = set(re.findall(r"\{([WUBRG])\}", text_str))
+            if not mana_symbols:
+                return True
+            return mana_symbols.issubset(allowed)
+
+        # 無色カード（アーティファクト等）：常に含める
+        return True
+
+    if allowed:
+        filtered = filtered[filtered.apply(row_matches, axis=1)]
+
+    filtered = filtered.sort_values(by=["mana value", "name"]).reset_index(drop=True)
+
+    # チャットに不要な Image URL や空フィールドを削って極限まで軽量化
+    lines = []
+    for _, row in filtered.iterrows():
+        item = {
+            "Name": row["name"],
+            "Type": row["type"],
+            "MV": int(row["mana value"]) if float(row["mana value"]).is_integer() else float(row["mana value"]),
+        }
+        if row["mana cost"]:
+            item["Cost"] = row["mana cost"]
+        if row["colors"]:
+            item["Colors"] = row["colors"]
+        if row["p/t"]:
+            item["P/T"] = row["p/t"]
+        if row["loyalty"]:
+            item["Loyalty"] = row["loyalty"]
+        if row["text"]:
+            item["Text"] = row["text"]
+        lines.append(json.dumps(item, ensure_ascii=False))
+
+    return "\n".join(lines), len(lines)
 
 
 # ==========================================
@@ -736,9 +814,46 @@ if not deck_df.empty:
     st.divider()
     st.subheader("💬 Geminiチャット連携（上位モデル診断 ＆ DB検索）")
 
-    tab_copy, tab_paste = st.tabs(["1. チャットへ渡すデータをコピー", "2. 返ってきた検索JSONでDB検索"])
+    tab_copy, tab_paste = st.tabs(["1. チャットへ渡すデータ＆軽量プール", "2. 返ってきた検索JSONでDB検索"])
 
     with tab_copy:
+        st.markdown("##### 📦 Step 1: チャット添付用の軽量カードプールをDL")
+        detected_colors = detect_deck_colors(deck_details)
+        pool_colors = st.multiselect(
+            "プールに含める色（デッキから自動判定・タッチ色の追加も可）",
+            options=WUBRG_ORDER,
+            default=detected_colors,
+            key="light_pool_colors",
+        )
+        lp1, lp2, lp3 = st.columns(3)
+        with lp1:
+            lp_ex_ub = st.checkbox("UB除外", value=True, key="lp_ex_ub")
+        with lp2:
+            lp_ex_ban = st.checkbox("禁止除外", value=True, key="lp_ex_ban")
+        with lp3:
+            lp_filter_lands = st.checkbox("他色土地を除外", value=True, key="lp_filter_lands")
+
+        light_jsonl, light_count = build_lightweight_pool_jsonl(
+            df=df,
+            target_colors=pool_colors,
+            exclude_ub=lp_ex_ub,
+            exclude_banned=lp_ex_ban,
+            filter_offcolor_lands=lp_filter_lands,
+        )
+        size_kb = len(light_jsonl.encode("utf-8")) / 1024
+        color_tag = "".join(pool_colors) if pool_colors else "Colorless"
+        dl_filename = f"{selected_format}_{color_tag}_Cardpool.txt"
+
+        st.download_button(
+            label=f"📥 軽量カードプールをDL（{light_count}枚 / 約{size_kb:.0f} KB）",
+            data=light_jsonl,
+            file_name=dl_filename,
+            mime="text/plain",
+            type="primary",
+            use_container_width=True,
+        )
+
+        st.markdown("##### 📋 Step 2: 診断用プロンプトをコピーしてチャットに貼付")
         chat_note = st.text_input(
             "チャットで相談したいこと（任意）",
             placeholder="例：対アグロの序盤がキツい。辛口で改善案を出して。",
@@ -757,10 +872,10 @@ if not deck_df.empty:
 
         fence = "`" * 3
         chat_prompt = (
-            "以下のMTGデッキデータ（正確なオラクルテキスト付き）と、あわせて添付したカードプールファイル（JSONL）を元に、熟練ビルダーとして辛口で診断し、具体的な入れ替え案を提案してください。\n\n"
+            "以下のMTGデッキデータ（正確なオラクルテキスト付き）と、あわせて添付した軽量カードプールファイル（JSONL）を元に、熟練ビルダーとして辛口で診断し、具体的な入れ替え案を提案してください。\n\n"
             "【厳守ルール】\n"
             "1. 渡されたデッキデータと添付されたカードプールファイルに記載されたカード情報のみを事実として扱うこと。ファイルに存在しないカードは絶対に提案しないこと。\n"
-            '2. 入れ替え・追加候補として提案できるのは、添付ファイル内で `"Format Status": "Legal"` となっているカードのみとする（`"Universes Beyond"` および `"Banned"` はメイン・サイド問わず完全に除外すること）。\n'
+            "2. 添付ファイルはすでに該当フォーマットのリーガルカード（UB・禁止除外済み）かつ採用可能な色に絞り込み済みなので、入れ替え候補は必ずこの添付ファイルの中から選ぶこと。\n"
             "3. 抽象論ではなく、デッキ内の具体的なカード名を挙げて「OUT（抜く・減らす候補）」と、添付ファイルから選んだ「IN（入れ替え候補）」をセットで提案し、シナジーやマナカーブの観点から理由を明確にすること。\n"
             "4. 最後に、アプリ側のDB検索でも確認できるよう、補強枠の検索条件（search_specs）を以下のJSON形式で出力すること。\n\n"
             f"【相談内容】\n{chat_note if chat_note.strip() else '総合的に診断し、添付カードプールから具体的な入れ替え案を出してほしい'}\n\n"
@@ -779,7 +894,7 @@ if not deck_df.empty:
             f"【デッキ集計データ】\n{json.dumps(chat_stats, ensure_ascii=False, indent=2)}\n\n"
             f"【採用カード一覧】\n{json.dumps(deck_payload, ensure_ascii=False, indent=2)}\n"
         )
-        st.caption("右上のコピーボタンを押し、そのままGeminiチャットに貼り付けてください。")
+        st.caption("Step 1のファイルをGeminiチャットに添付し、下のプロンプトを右上のコピーボタンから貼り付けて送信してください。")
         st.code(chat_prompt, language="markdown")
 
     with tab_paste:
