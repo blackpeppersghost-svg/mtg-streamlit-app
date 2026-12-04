@@ -149,14 +149,15 @@ def detect_deck_colors(deck_details: pd.DataFrame) -> list[str]:
     return [c for c in WUBRG_ORDER if c in found]
 
 
-def build_lightweight_pool_jsonl(
+def build_lightweight_pool_csv(
     df: pd.DataFrame,
     target_colors: list[str],
     exclude_ub: bool = True,
     exclude_banned: bool = True,
     filter_offcolor_lands: bool = True,
+    strip_reminder: bool = True,
 ) -> tuple[str, int]:
-    """チャット添付用の超軽量JSONL（デッキ色＋無色/土地、Legalのみ、Image URL除外）を生成"""
+    """チャット添付用の超軽量CSV（トークン最小化版）を生成"""
     filtered = df.copy()
 
     if exclude_banned:
@@ -171,12 +172,10 @@ def build_lightweight_pool_jsonl(
         type_str = str(row["type"]).lower()
         text_str = str(row["text"])
 
-        # 色を持つカード：指定色に完全に収まるものだけ残す
         if color_str:
             card_colors = {c.strip().upper() for c in color_str.split(",") if c.strip()}
             return card_colors.issubset(allowed)
 
-        # 土地カード：他色専用土地を省くオプション
         if "land" in type_str:
             if not filter_offcolor_lands or not allowed:
                 return True
@@ -185,7 +184,6 @@ def build_lightweight_pool_jsonl(
                 return True
             return mana_symbols.issubset(allowed)
 
-        # 無色カード（アーティファクト等）：常に含める
         return True
 
     if allowed:
@@ -193,27 +191,30 @@ def build_lightweight_pool_jsonl(
 
     filtered = filtered.sort_values(by=["mana value", "name"]).reset_index(drop=True)
 
-    # チャットに不要な Image URL や空フィールドを削って極限まで軽量化
-    lines = []
+    rows = []
     for _, row in filtered.iterrows():
-        item = {
-            "Name": row["name"],
-            "Type": row["type"],
-            "MV": int(row["mana value"]) if float(row["mana value"]).is_integer() else float(row["mana value"]),
-        }
-        if row["mana cost"]:
-            item["Cost"] = row["mana cost"]
-        if row["colors"]:
-            item["Colors"] = row["colors"]
-        if row["p/t"]:
-            item["P/T"] = row["p/t"]
-        if row["loyalty"]:
-            item["Loyalty"] = row["loyalty"]
-        if row["text"]:
-            item["Text"] = row["text"]
-        lines.append(json.dumps(item, ensure_ascii=False))
+        text = row["text"]
+        if strip_reminder and text:
+            # 括弧内のリマインダーテキストを除去してトークンを大幅削減
+            text = re.sub(r"\s*\([^()]*\)", "", text)
+        # 改行を " / " に置換して1行1カードに圧縮
+        text = re.sub(r"\s*\n+\s*", " / ", text).strip()
 
-    return "\n".join(lines), len(lines)
+        # P/Tと初期忠誠度を1列に統合して列数（カンマ）を削減
+        stat = row["p/t"] if row["p/t"] else (f"L:{row['loyalty']}" if row["loyalty"] else "")
+
+        rows.append({
+            "Name": row["name"],
+            "Cost": row["mana cost"],
+            "MV": int(row["mana value"]) if float(row["mana value"]).is_integer() else float(row["mana value"]),
+            "Type": row["type"],
+            "Stat": stat,
+            "Text": text,
+        })
+
+    out_df = pd.DataFrame(rows, columns=["Name", "Cost", "MV", "Type", "Stat", "Text"])
+    csv_text = out_df.to_csv(index=False)
+    return csv_text, len(rows)
 
 
 # ==========================================
@@ -817,7 +818,7 @@ if not deck_df.empty:
     tab_copy, tab_paste = st.tabs(["1. チャットへ渡すデータ＆軽量プール", "2. 返ってきた検索JSONでDB検索"])
 
     with tab_copy:
-        st.markdown("##### 📦 Step 1: チャット添付用の軽量カードプールをDL")
+        st.markdown("##### 📦 Step 1: チャット添付用の軽量カードプール（CSV）をDL")
         detected_colors = detect_deck_colors(deck_details)
         pool_colors = st.multiselect(
             "プールに含める色（デッキから自動判定・タッチ色の追加も可）",
@@ -825,30 +826,34 @@ if not deck_df.empty:
             default=detected_colors,
             key="light_pool_colors",
         )
-        lp1, lp2, lp3 = st.columns(3)
+        lp1, lp2, lp3, lp4 = st.columns(4)
         with lp1:
             lp_ex_ub = st.checkbox("UB除外", value=True, key="lp_ex_ub")
         with lp2:
             lp_ex_ban = st.checkbox("禁止除外", value=True, key="lp_ex_ban")
         with lp3:
-            lp_filter_lands = st.checkbox("他色土地を除外", value=True, key="lp_filter_lands")
+            lp_filter_lands = st.checkbox("他色土地除外", value=True, key="lp_filter_lands")
+        with lp4:
+            lp_strip_rem = st.checkbox("注釈文を省略", value=True, key="lp_strip_rem", help="括弧内のルール説明を削ってトークンを大幅節約")
 
-        light_jsonl, light_count = build_lightweight_pool_jsonl(
+        light_csv, light_count = build_lightweight_pool_csv(
             df=df,
             target_colors=pool_colors,
             exclude_ub=lp_ex_ub,
             exclude_banned=lp_ex_ban,
             filter_offcolor_lands=lp_filter_lands,
+            strip_reminder=lp_strip_rem,
         )
-        size_kb = len(light_jsonl.encode("utf-8")) / 1024
+        size_kb = len(light_csv.encode("utf-8")) / 1024
+        char_k = len(light_csv) / 1000
         color_tag = "".join(pool_colors) if pool_colors else "Colorless"
-        dl_filename = f"{selected_format}_{color_tag}_Cardpool.txt"
+        dl_filename = f"{selected_format}_{color_tag}_Cardpool.csv"
 
         st.download_button(
-            label=f"📥 軽量カードプールをDL（{light_count}枚 / 約{size_kb:.0f} KB）",
-            data=light_jsonl,
+            label=f"📥 軽量カードプールをDL（{light_count}枚 / 約{char_k:.0f}k文字・{size_kb:.0f} KB）",
+            data=light_csv,
             file_name=dl_filename,
-            mime="text/plain",
+            mime="text/csv",
             type="primary",
             use_container_width=True,
         )
@@ -872,13 +877,13 @@ if not deck_df.empty:
 
         fence = "`" * 3
         chat_prompt = (
-            "以下のMTGデッキデータ（正確なオラクルテキスト付き）と、あわせて添付した軽量カードプールファイル（JSONL）を元に、熟練ビルダーとして辛口で診断し、具体的な入れ替え案を提案してください。\n\n"
+            "以下のMTGデッキデータ（正確なオラクルテキスト付き）と、あわせて添付した軽量カードプールファイル（CSV）を元に、熟練ビルダーとして辛口で診断し、具体的な入れ替え案を提案してください。\n\n"
             "【厳守ルール】\n"
-            "1. 渡されたデッキデータと添付されたカードプールファイルに記載されたカード情報のみを事実として扱うこと。ファイルに存在しないカードは絶対に提案しないこと。\n"
-            "2. 添付ファイルはすでに該当フォーマットのリーガルカード（UB・禁止除外済み）かつ採用可能な色に絞り込み済みなので、入れ替え候補は必ずこの添付ファイルの中から選ぶこと。\n"
-            "3. 抽象論ではなく、デッキ内の具体的なカード名を挙げて「OUT（抜く・減らす候補）」と、添付ファイルから選んだ「IN（入れ替え候補）」をセットで提案し、シナジーやマナカーブの観点から理由を明確にすること。\n"
+            "1. 渡されたデッキデータと添付されたCSVファイルに記載されたカード情報のみを事実として扱うこと。ファイルに存在しないカードは絶対に提案しないこと。\n"
+            "2. 添付CSVは該当フォーマットのリーガルカード（UB・禁止除外済み）かつ採用可能な色に絞り込み済みなので、入れ替え候補は必ずこのCSVの中から選ぶこと。\n"
+            "3. 抽象論ではなく、デッキ内の具体的なカード名を挙げて「OUT（抜く・減らす候補）」と、添付CSVから選んだ「IN（入れ替え候補）」をセットで提案し、シナジーやマナカーブの観点から理由を明確にすること。\n"
             "4. 最後に、アプリ側のDB検索でも確認できるよう、補強枠の検索条件（search_specs）を以下のJSON形式で出力すること。\n\n"
-            f"【相談内容】\n{chat_note if chat_note.strip() else '総合的に診断し、添付カードプールから具体的な入れ替え案を出してほしい'}\n\n"
+            f"【相談内容】\n{chat_note if chat_note.strip() else '総合的に診断し、添付CSVから具体的な入れ替え案を出してほしい'}\n\n"
             "【出力してほしい検索用JSONの形式】\n"
             f"{fence}json\n"
             "[\n"
@@ -895,7 +900,7 @@ if not deck_df.empty:
             f"【採用カード一覧】\n{json.dumps(deck_payload, ensure_ascii=False, indent=2)}\n"
         )
         with st.expander("📋 診断用プロンプトを表示・コピー", expanded=False):
-            st.caption("Step 1のファイルをGeminiチャットに添付し、右上のコピーボタンから貼り付けて送信してください。")
+            st.caption("Step 1のCSVファイルをGeminiチャットに添付し、右上のコピーボタンから貼り付けて送信してください。")
             st.code(chat_prompt, language="markdown")
 
     with tab_paste:
